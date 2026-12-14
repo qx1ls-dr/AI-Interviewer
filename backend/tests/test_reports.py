@@ -230,3 +230,36 @@ def test_queue_reservation_and_worker_without_redis_or_external_model(monkeypatc
         with pytest.raises(RuntimeError, match="не завершён"):
             jobs.run_analysis_job(sid, job_id, protected)
         assert client.get(ANALYSIS).json()["state"] == "ready"
+
+
+def test_empty_skipped_session_cannot_unlock_report():
+    with client_for(FakeProvider()) as client:
+        seed(client, 5)
+        with Session(client.app.state.database_engine) as db:
+            db.scalar(
+                select(Message).where(Message.role == "user").order_by(Message.id)
+            ).content = "Пропустить вопрос"
+            db.commit()
+        assert client.get("/api/surveys").json()[0]["completed"] == 4
+        assert client.post(URL + "/close").is_success
+        assert client.get(ANALYSIS).json()["completed_interviews"] == 4
+        assert client.post(ANALYSIS).status_code == 400
+
+
+@pytest.mark.parametrize("failure", ["audit", "enqueue"])
+def test_failed_dispatch_is_retryable(monkeypatch, failure):
+    def unavailable(*args):
+        raise RuntimeError("Синтетический сбой")
+
+    with client_for(FakeProvider(), redis_url="redis://example.invalid") as client:
+        seed(client, 5)
+        assert client.post(URL + "/close").is_success
+        monkeypatch.setattr("app.api.analysis.enqueue", lambda *args: None)
+        with monkeypatch.context() as patch:
+            patch.setattr("app.api.analysis." + failure, unavailable)
+            assert client.post(ANALYSIS).status_code == 503
+        assert client.get(ANALYSIS).json()["state"] == "closed"
+        assert client.post(ANALYSIS).json()["state"] == "analyzing"
+        monkeypatch.setattr("app.api.analysis.job_lost", lambda *_: True)
+        assert client.get(ANALYSIS).json()["state"] == "error"
+        assert client.post(ANALYSIS).json()["state"] == "analyzing"

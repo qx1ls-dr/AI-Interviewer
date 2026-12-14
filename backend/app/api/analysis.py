@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from app.analysis.export import pdf_report, xlsx_report
-from app.analysis.jobs import enqueue, mark_failed, process_analysis
+from app.analysis.jobs import enqueue, job_lost, mark_failed, process_analysis
 from app.analysis.summary import (
     NoCompletedInterviewsError,
     SurveySummary,
@@ -47,7 +47,14 @@ def _status(database: Session, survey: Survey, plan: Plan | None, protected: boo
 @router.get("/surveys/{survey_id}/analysis")
 def get_analysis(survey_id: int, request: Request, database: DatabaseDependency) -> SurveySummary:
     survey = owned(database, request, survey_id)
-    return _status(database, survey, database.get(Plan, survey_id), request.app.state.auth_required)
+    plan = database.get(Plan, survey_id)
+    redis_url = request.app.state.settings.redis_url
+    if plan and plan.state == "analyzing" and redis_url and plan.job_id:
+        job_id = plan.job_id
+        if job_lost(redis_url, job_id):
+            # CAS не перезапишет уже готовый отчёт или повторно запущенную задачу.
+            mark_failed(database, survey_id, job_id)
+    return _status(database, survey, plan, request.app.state.auth_required)
 
 
 @router.post("/surveys/{survey_id}/analysis")
@@ -79,14 +86,21 @@ async def analyze_survey_endpoint(
     )
     if not claimed.rowcount:
         raise HTTPException(409, "Опрос недоступен для анализа")
-    database.commit()
-    audit(request, "analysis_started", survey_id)
-    if settings.redis_url:
+
+    def dispatch():
+        # Освобождаем блокировку плана прямо в потоке постановки задачи.
+        # Конкурирующий запрос может ожидать её в основном цикле событий.
         try:
-            await run_in_threadpool(enqueue, settings.redis_url, survey_id, job_id, protected)
+            audit(request, "analysis_started", survey_id)
+            if settings.redis_url:
+                enqueue(settings.redis_url, survey_id, job_id, protected)
+            database.commit()
         except Exception:
-            mark_failed(database, survey_id, job_id)
-            raise HTTPException(503, "Очередь недоступна. Повторите запуск.") from None
+            database.rollback()
+            raise HTTPException(503, "Не удалось запустить анализ. Повторите запуск.") from None
+
+    await run_in_threadpool(dispatch)
+    if settings.redis_url:
         status.state = "analyzing"
         return status
     try:

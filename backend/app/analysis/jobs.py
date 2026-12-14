@@ -3,8 +3,10 @@
 import asyncio
 
 from redis import Redis
+from redis.exceptions import RedisError
 from rq import Queue
-from rq.job import Callback
+from rq.exceptions import NoSuchJobError
+from rq.job import Callback, Job
 from sqlalchemy import update
 from sqlalchemy.orm import Session
 
@@ -42,7 +44,8 @@ async def process_analysis(
     protected: bool,
     model: str,
 ) -> SurveySummary:
-    plan = database.get(Plan, survey_id, populate_existing=True)
+    # В PostgreSQL ожидаем фиксации запуска, даже если RQ забрал задачу сразу.
+    plan = database.get(Plan, survey_id, populate_existing=True, with_for_update=True)
     survey = database.get(Survey, survey_id)
     if not survey or not plan or plan.state != "analyzing" or plan.job_id != job_id:
         raise RuntimeError("Задача анализа устарела")
@@ -121,3 +124,15 @@ def enqueue(redis_url: str, survey_id: int, job_id: str, protected: bool) -> Non
             result_ttl=0,
             on_failure=Callback(_failed_job),
         )
+
+
+def job_lost(redis_url: str, job_id: str) -> bool:
+    """Недоступность Redis ещё не означает, что задача утрачена."""
+    try:
+        with Redis.from_url(redis_url, socket_connect_timeout=2, socket_timeout=2) as connection:
+            status = Job.fetch(job_id, connection=connection).get_status()
+            return status in {"failed", "stopped", "canceled", "finished"}
+    except NoSuchJobError:
+        return True
+    except RedisError:
+        return False

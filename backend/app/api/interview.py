@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
+from app.analysis.summary import SKIP_ANSWER
 from app.api.dependencies import CrisisContactsDependency, DatabaseDependency, LLMProviderDependency
 from app.api.policy import access_session, check_open, digest
 from app.interview.engine import THANK_YOU_MESSAGE, formulate_question, get_next_interviewer_message
@@ -29,13 +30,15 @@ class Start(BaseModel):
 
 
 class RespondentMessage(BaseModel):
-    content: str = Field(min_length=1, max_length=2000)
+    content: str | None = Field(default=None, min_length=1, max_length=2000)
     client_message_id: str | None = Field(default=None, min_length=1, max_length=100)
     version: int | None = Field(default=None, ge=0)
 
     @field_validator("content")
     @classmethod
     def clean(cls, v):
+        if v is None:
+            return v
         if not v.strip():
             raise ValueError("Введите ответ")
         return v.strip()
@@ -177,8 +180,15 @@ async def send_message(
             raise HTTPException(422, "Укажите номер шага и идентификатор сообщения")
         key = form.client_message_id or p.pending or uuid4().hex
         turn = database.get(Turn, (session_id, key))
-        crisis = contains_crisis_phrase(form.content)
-        clean = anonymize_text(form.content)
+        if form.content is None:
+            if not turn or not form.client_message_id or form.version is None:
+                raise HTTPException(422, "Для нового шага нужен ответ")
+            # При восстановлении берём текст из БД. Метки могут быть длиннее исходника.
+            clean = database.get(Message, turn.message_id).content
+            crisis = s.is_crisis or contains_crisis_phrase(clean)
+        else:
+            crisis = s.is_crisis or contains_crisis_phrase(form.content)
+            clean = anonymize_text(form.content)
         if turn:
             if database.get(Message, turn.message_id).content != clean:
                 raise HTTPException(409, "Изменено содержимое отправленного сообщения")
@@ -206,15 +216,26 @@ async def send_message(
             database.flush()
             turn = Turn(session_id=session_id, client_message_id=key, message_id=msg.id)
             database.add(turn)
+            s.is_crisis = crisis
             if secure:
+                # Сначала исходник. Если фиксация шага не прошла, повтор с тем же
+                # ключом использует существующую запись. Сессия уже есть в обеих БД.
                 with Session(request.app.state.identity_engine) as private:
-                    private.add(
-                        Original(session_id=session_id, client_message_id=key, content=form.content)
+                    original = private.scalar(
+                        select(Original).where(
+                            Original.session_id == session_id, Original.client_message_id == key
+                        )
                     )
-                    database.commit()
-                    private.commit()
-            else:
-                database.commit()
+                    if original and original.content != form.content:
+                        raise HTTPException(409, "Изменено содержимое отправленного сообщения")
+                    if not original:
+                        private.add(
+                            Original(
+                                session_id=session_id, client_message_id=key, content=form.content
+                            )
+                        )
+                        private.commit()
+            database.commit()
         questions, goal = survey.questions, survey.goal
         idx, count = s.current_question_index, s.clarification_count
         limit = plan.max_clarifications if plan else 1
@@ -281,7 +302,10 @@ async def finish(
         answers = [m["content"] for m in history(database, session_id) if m["role"] == "user"]
         if not answers:
             raise HTTPException(409, "Сначала ответьте на вопрос")
-        if isinstance(provider, FakeProvider):
+        answers = [a for a in answers if a != SKIP_ANSWER]
+        if not answers:
+            summary = "Все вопросы пропущены."
+        elif isinstance(provider, FakeProvider):
             summary = " ".join(answers)[:2000]
         else:
             draft = await provider.get_json_response(
@@ -303,6 +327,13 @@ async def finish(
 async def confirm(session_id: int, form: Confirm, request: Request, database: DatabaseDependency):
     async with request.app.state.locks[session_id % 64]:
         s, p, survey, plan = load(database, request, session_id)
+        # Ответ на подтверждение мог потеряться уже после записи и закрытия опроса.
+        if (
+            p.status == "confirmed"
+            and p.rating == form.rating
+            and p.summary == anonymize_text(form.summary)
+        ):
+            return {"message": THANK_YOU_MESSAGE}
         check_open(plan)
         if p.status != "review" or not p.summary or not form.summary.strip():
             raise HTTPException(409, "Сначала проверьте резюме")
@@ -326,12 +357,26 @@ async def confirm(session_id: int, form: Confirm, request: Request, database: Da
 @router.delete("/sessions/{session_id}")
 async def remove(session_id: int, request: Request, database: DatabaseDependency):
     async with request.app.state.locks[session_id % 64]:
-        s, p, survey, _ = load(database, request, session_id)
-        plan = database.get(Plan, survey.id, with_for_update=True, populate_existing=True)
-        if plan and plan.state not in ("published", "closed"):
-            raise HTTPException(409, "Анализ уже начат")
+        access_session(request, session_id)
+        s = database.get(InterviewSession, session_id)
+        if s:
+            plan = database.get(Plan, s.survey_id, with_for_update=True, populate_existing=True)
+            if plan and plan.state not in ("published", "closed"):
+                raise HTTPException(409, "Анализ уже начат")
         with Session(request.app.state.identity_engine) as private:
+            # Повтор после сбоя между фиксациями разрешён только по ключу
+            # ещё привязанного приглашения, проверенному в access_session.
+            if not s and not private.scalar(
+                select(Invite.id).where(Invite.session_id == session_id)
+            ):
+                raise HTTPException(404, "Интервью не найдено")
             private.execute(delete(Original).where(Original.session_id == session_id))
+            private.commit()
+            if s:
+                for table in (Turn, Message, Participation):
+                    database.execute(delete(table).where(table.session_id == session_id))
+                database.delete(s)
+                database.commit()
             private.execute(
                 update(Invite)
                 .where(Invite.session_id == session_id)
@@ -343,9 +388,5 @@ async def remove(session_id: int, request: Request, database: DatabaseDependency
                     consent_version=None,
                 )
             )
-            for table in (Turn, Message, Participation):
-                database.execute(delete(table).where(table.session_id == session_id))
-            database.delete(s)
-            database.commit()
             private.commit()
         return {"ok": True}

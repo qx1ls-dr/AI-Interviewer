@@ -105,6 +105,12 @@ def test_pilot_resume_confirm_delete():
         with Session(c.app.state.identity_engine) as private:
             assert private.scalar(select(func.count()).select_from(Original)) == 3
         assert c.post(url + "/close").status_code == 200
+        confirmation = dict(summary="Исправленный отзыв", rating=5)
+        assert c.post(chat + "/confirm", headers=h, json=confirmation).status_code == 200
+        assert (
+            c.post(chat + "/confirm", headers=h, json=dict(confirmation, rating=1)).status_code
+            == 409
+        )
         assert c.delete(chat, headers=h).status_code == 200
         assert c.get(chat, headers=h).status_code == 404
         with Session(c.app.state.identity_engine) as private:

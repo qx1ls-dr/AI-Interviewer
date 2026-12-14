@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
+from app.analysis.summary import has_answer
 from app.api.dependencies import DatabaseDependency, LLMProviderDependency
 from app.api.policy import actor, audit, check_open, digest, owned
 from app.llm.fake import FakeProvider
@@ -152,19 +153,38 @@ def list_surveys(request: Request, database: DatabaseDependency):
         database.execute(
             select(InterviewSession.survey_id, func.count())
             .join(Participation, Participation.session_id == InterviewSession.id)
-            .where(Participation.status == "confirmed")
+            .where(
+                Participation.status == "confirmed",
+                InterviewSession.is_crisis.is_(False),
+                has_answer(),
+            )
             .group_by(InterviewSession.survey_id)
         ).all()
     )
     return [
-        dict(**info(s, p), invited=invited.get(s.id, 0), completed=completed.get(s.id, 0))
+        dict(
+            **info(s, p),
+            invited=invited.get(s.id, 0),
+            completed=p.report["completed_interviews"]
+            if p and p.report
+            else completed.get(s.id, 0),
+        )
         for s, p in database.execute(q)
     ]
 
 
 @router.get("/surveys/{survey_id}")
 def get_survey(survey_id: int, request: Request, database: DatabaseDependency):
-    return info(owned(database, request, survey_id), database.get(Plan, survey_id))
+    result = info(owned(database, request, survey_id), database.get(Plan, survey_id))
+    if not request.app.state.auth_required:
+        return result
+    with Session(request.app.state.identity_engine) as private:
+        result["invited"] = private.scalar(
+            select(func.count())
+            .select_from(Invite)
+            .where(Invite.survey_id == survey_id, Invite.revoked.is_(False))
+        )
+    return result
 
 
 @router.patch("/surveys/{survey_id}")

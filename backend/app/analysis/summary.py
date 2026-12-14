@@ -93,6 +93,16 @@ class NoCompletedInterviewsError(ValueError):
     """Нельзя публиковать результаты при недостаточном числе интервью."""
 
 
+SKIP_ANSWER = "Пропустить вопрос"
+
+
+def has_answer():
+    """Пропуск из интерфейса сам по себе не даёт права открыть отчёт."""
+    return InterviewSession.messages.any(
+        (Message.role == "user") & (func.trim(Message.content).not_in(["", SKIP_ANSWER]))
+    )
+
+
 def eligible_sessions(database: Session, survey: Survey, protected: bool) -> list[int]:
     confirmed = Participation.status == "confirmed"
     if not protected:
@@ -108,9 +118,7 @@ def eligible_sessions(database: Session, survey: Survey, protected: bool) -> lis
             InterviewSession.survey_id == survey.id,
             InterviewSession.is_crisis.is_(False),
             confirmed,
-            InterviewSession.messages.any(
-                (Message.role == "user") & (func.length(func.trim(Message.content)) > 0)
-            ),
+            has_answer(),
         )
         .order_by(InterviewSession.id)
     )
@@ -177,6 +185,7 @@ async def _extract(
             select(Message).where(Message.session_id == sid).order_by(Message.id)
         )
         if message.role in ("assistant", "user")
+        and not (message.role == "user" and message.content == SKIP_ANSWER)
     ]
     # Номера действуют только внутри запроса. Внешней модели не нужны ключи БД.
     sources = {

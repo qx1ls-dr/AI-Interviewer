@@ -6,7 +6,7 @@ from app.demo import DEMO_ANSWERS, DEMO_QUESTIONS, seed_demo
 from app.models import InterviewSession, Message, Survey
 
 
-def test_seed_demo_creates_four_complete_interviews_once() -> None:
+def test_seed_demo_creates_five_complete_interviews_once() -> None:
     engine = create_database_engine("sqlite://")
     create_tables(engine)
 

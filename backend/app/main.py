@@ -8,6 +8,7 @@ from pathlib import Path
 from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, PlainTextResponse
+from sqlalchemy.exc import SQLAlchemyError
 
 from app import __version__, access
 from app.api.admin import router as admin_router
@@ -118,6 +119,13 @@ def create_app(
         redoc_url=None,
     )
     app.add_middleware(PrivacyMiddleware)
+
+    @app.exception_handler(SQLAlchemyError)
+    async def storage_unavailable(request: Request, exc: SQLAlchemyError):
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "Не удалось сохранить или прочитать данные. Повторите попытку."},
+        )
 
     @app.exception_handler(RequestValidationError)
     async def invalid(request: Request, exc: RequestValidationError):

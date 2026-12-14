@@ -28,7 +28,7 @@ def stats(request: Request, database: DatabaseDependency):
         ]
     q = (
         select(
-            Plan.survey_id,
+            func.coalesce(Plan.survey_id, Usage.survey_id),
             Plan.token_limit,
             func.count(Usage.id),
             func.sum(Usage.input_tokens),
@@ -37,8 +37,9 @@ def stats(request: Request, database: DatabaseDependency):
             func.avg(Usage.elapsed_ms),
             func.sum(case((Usage.retry, 1), else_=0)),
         )
-        .outerjoin(Usage, Usage.survey_id == Plan.survey_id)
-        .group_by(Plan.survey_id, Plan.token_limit)
+        .select_from(Plan)
+        .outerjoin(Usage, Usage.survey_id == Plan.survey_id, full=True)
+        .group_by(Plan.survey_id, Usage.survey_id, Plan.token_limit)
     )
     usage = [
         dict(

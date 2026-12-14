@@ -19,8 +19,9 @@ def create_database_engine(database_url: str) -> Engine:
             database_url,
             connect_args=connect_args,
             poolclass=StaticPool,
+            hide_parameters=True,
         )
-    return create_engine(database_url, connect_args=connect_args)
+    return create_engine(database_url, connect_args=connect_args, hide_parameters=True)
 
 
 def create_tables(engine: Engine) -> None:

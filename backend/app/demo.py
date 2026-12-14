@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.database import create_database_engine, create_tables
 from app.models import InterviewSession, Message, Survey
+from app.records import Participation, Plan
 
 DEMO_TITLE = "Демо: семинарские занятия"
 DEMO_QUESTIONS = [
@@ -34,11 +35,16 @@ DEMO_ANSWERS = [
         "На семинарах можно добавить ещё несколько практических заданий.",
         "Небольшие задания к каждой теме помогли бы готовиться заранее.",
     ],
+    [
+        "Наглядные примеры помогают применять теорию.",
+        "Не хватает времени на разбор самостоятельных решений.",
+        "Хотелось бы решать задачи в парах.",
+    ],
 ]
 
 
 def seed_demo(database: Session) -> int:
-    """Создать демо-опрос и четыре завершённых интервью, если их ещё нет."""
+    """Создать демо-опрос и пять завершённых интервью, если их ещё нет."""
     existing_survey = database.scalar(select(Survey).where(Survey.title == DEMO_TITLE))
     if existing_survey is not None:
         return existing_survey.id
@@ -51,6 +57,9 @@ def seed_demo(database: Session) -> int:
     database.add(survey)
     database.flush()
 
+    database.add(
+        Plan(survey_id=survey.id, state="published", codebook=["Практические занятия", "Прочее"])
+    )
     for answers in DEMO_ANSWERS:
         interview = InterviewSession(
             survey_id=survey.id,
@@ -59,6 +68,7 @@ def seed_demo(database: Session) -> int:
         database.add(interview)
         database.flush()
 
+        database.add(Participation(session_id=interview.id, status="confirmed"))
         for question, answer in zip(DEMO_QUESTIONS, answers, strict=True):
             database.add_all(
                 [
@@ -73,6 +83,12 @@ def seed_demo(database: Session) -> int:
 
 def main() -> None:
     settings = get_settings()
+    if (
+        settings.protected
+        or settings.analytics_database_url
+        or not settings.database_url.startswith("sqlite")
+    ):
+        raise SystemExit("Демо доступно только в локальном открытом режиме SQLite")
     engine = create_database_engine(settings.database_url)
     create_tables(engine)
     try:
