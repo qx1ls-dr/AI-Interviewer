@@ -89,6 +89,7 @@ export function SurveyEditor({ surveyId, demo }: { surveyId?: number; demo: bool
   const [loadError, setLoadError] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [generationError, setGenerationError] = useState("");
   const [replace, setReplace] = useState(false);
   const [busy, setBusy] = useState<"generate" | "save">();
   const topicsHint = useId();
@@ -115,7 +116,8 @@ export function SurveyEditor({ surveyId, demo }: { surveyId?: number; demo: bool
     setReplace(false);
     setError("");
     setNotice("");
-    if (!form.goal.trim()) { setError("Укажите цель опроса, чтобы подготовить вопросы."); return; }
+    setGenerationError("");
+    if (!form.goal.trim()) { setGenerationError("Укажите цель опроса, чтобы подготовить вопросы."); return; }
     setBusy("generate");
     try {
       const proposed = await api<{ questions: string[] }>(surveyId ? "/surveys/" + surveyId + "/generate-plan" : "/surveys/generate-plan", "POST", {
@@ -126,7 +128,7 @@ export function SurveyEditor({ surveyId, demo }: { surveyId?: number; demo: bool
       update("questions", proposed.questions);
       setNotice("Вопросы добавлены. Проверьте и при необходимости отредактируйте их перед сохранением.");
     } catch (reason) {
-      setError(errorText(reason));
+      setGenerationError(errorText(reason));
     } finally {
       setBusy(undefined);
     }
@@ -135,6 +137,7 @@ export function SurveyEditor({ surveyId, demo }: { surveyId?: number; demo: bool
     event.preventDefault();
     setError("");
     setNotice("");
+    setGenerationError("");
     const questions = form.questions.map((question) => question.trim());
     const codebook = [...new Set(topics.split("\n").map((topic) => topic.trim()).filter(Boolean))];
     if (!form.title.trim() || !form.goal.trim() || questions.some((question) => !question)) {
@@ -178,6 +181,7 @@ export function SurveyEditor({ surveyId, demo }: { surveyId?: number; demo: bool
         <div className="section-head"><div><h2 id="questions">Основные вопросы</h2><p className="muted">Добавьте от 3 до 5 вопросов. Интервьюер задаст их по порядку.</p></div>
           <button className="button button-soft" type="button" disabled={!!busy} onClick={() => form.questions.some((value) => value.trim()) ? setReplace(true) : void generate()}><Icon name="spark" size={17} />{busy === "generate" ? "Готовим вопросы…" : "Сгенерировать вопросы"}</button>
         </div>
+        {generationError && <Notice error>{generationError}</Notice>}
         {notice && <Notice>{notice}</Notice>}
         {form.questions.map((question, index) => <div className="question-input" key={keys[index]}>
           <label>Вопрос {index + 1}<input name={"question-" + (index + 1)} value={question} onChange={(event) => update("questions", form.questions.map((value, i) => i === index ? event.target.value : value))} required maxLength={500} /></label>

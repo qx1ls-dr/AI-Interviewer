@@ -12,6 +12,32 @@ import {
   transcript,
 } from "./fixtures";
 
+test("Генерация вопросов через локальный прокси без PUBLIC_ORIGIN", async ({ page }) => {
+  await page.goto("/surveys/new");
+  const section = page.getByRole("region", { name: "Основные вопросы" });
+  const generate = section.getByRole("button", { name: "Сгенерировать вопросы" });
+  await generate.click();
+  await expect(section.getByRole("alert")).toContainText("Укажите цель опроса");
+  await page.getByRole("textbox", { name: "Цель опроса" }).fill("Улучшить практикум");
+  const pending = page.waitForResponse((response) =>
+    response.url().endsWith("/api/surveys/generate-plan") && response.request().method() === "POST"
+  );
+  await generate.click();
+  const response = await pending;
+  expect(response.status()).toBe(200);
+  const { questions } = await response.json() as { questions: string[] };
+  expect(questions.length).toBeGreaterThanOrEqual(3);
+  expect(questions.length).toBeLessThanOrEqual(5);
+  for (const [i, question] of questions.entries()) {
+    await expect(section.getByRole("textbox", { name: `Вопрос ${i + 1}` })).toHaveValue(question);
+  }
+  await expect(section.getByRole("alert")).toHaveCount(0);
+  const denied = await page.request.post("/api/surveys/generate-plan", {
+    headers: { Origin: "https://foreign.example" }, data: { goal: "Проверка источника" },
+  });
+  expect(denied.status()).toBe(403);
+});
+
 test("Демо: от создания опроса до выгрузки отчёта после сбоя связи", async ({ page, context }, testInfo) => {
   const title = testInfo.project.name === "demo-mobile" ? "Опрос на смартфоне" : "Опрос на компьютере";
   await page.goto("/");

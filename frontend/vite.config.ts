@@ -5,7 +5,12 @@ export default defineConfig({
   plugins: [react()],
   server: {
     port: 5173,
-    // Запросы /api проксируются на FastAPI, чтобы не настраивать CORS в разработке.
-    proxy: { "/api": process.env.API_TARGET || "http://127.0.0.1:8000" },
+    // FastAPI сверяет Origin браузера с Host. Строковый вариант прокси Vite меняет Host.
+    proxy: {
+      "/api": {
+        target: process.env.API_TARGET || "http://127.0.0.1:8000",
+        changeOrigin: false,
+      },
+    },
   },
 });

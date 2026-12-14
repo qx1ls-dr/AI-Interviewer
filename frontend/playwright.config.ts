@@ -37,7 +37,8 @@ function servers(apiPort: number, appPort: number, origin: string, protectedMode
         CONSENT_FILE: "",
         CRISIS_CONTACTS: "",
         REDIS_URL: "",
-        PUBLIC_ORIGIN: origin,
+        // Как при локальном запуске, демо проверяет Origin относительно заголовка Host.
+        PUBLIC_ORIGIN: protectedMode ? origin : "",
         ADMIN_USERNAME: testAdmin.username,
         ADMIN_PASSWORD: protectedMode ? testAdmin.password : "",
       },
