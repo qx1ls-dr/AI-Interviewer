@@ -3,9 +3,12 @@
 import json
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
+from contextvars import ContextVar
 from typing import Literal, TypedDict, TypeVar
 
 from pydantic import BaseModel, ValidationError
+
+attempts: ContextVar[list[int] | None] = ContextVar("attempts", default=None)
 
 
 class ChatMessage(TypedDict):
@@ -26,6 +29,15 @@ class LLMProvider(ABC):
         """Возвращает текстовый ответ на список сообщений."""
 
     async def get_json_response(
+        self, messages: Sequence[ChatMessage], response_model: type[ResponseModel]
+    ) -> ResponseModel:
+        token = attempts.set([3])
+        try:
+            return await self._validate_json(messages, response_model)
+        finally:
+            attempts.reset(token)
+
+    async def _validate_json(
         self, messages: Sequence[ChatMessage], response_model: type[ResponseModel]
     ) -> ResponseModel:
         for attempt in range(3):
