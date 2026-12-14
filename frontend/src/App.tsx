@@ -1,416 +1,150 @@
-import { FormEvent, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
+import type { FormEvent, ReactNode } from "react";
+import { api, ApiError, errorText } from "./api";
+import type { Config, User } from "./api";
+import { Brand, Empty, Icon, Notice } from "./ui";
+import { SurveyDetail, SurveyEditor, SurveyList } from "./Surveys";
 
-type Survey = {
-  id: number;
-  title: string;
-  goal: string;
-  questions: string[];
-};
+const Interview = lazy(() => import("./Interview"));
+const Results = lazy(() => import("./Results"));
+const Admin = lazy(() => import("./Admin"));
 
-type ChatMessage = {
-  role: "assistant" | "user";
-  content: string;
-};
+function Login({ onLogin }: { onLogin: (user: User) => void }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
 
-type InterviewStarted = {
-  session_id: number;
-  message: string;
-  is_complete: boolean;
-};
-
-type InterviewReply = {
-  message: string;
-  is_complete: boolean;
-  is_crisis: boolean;
-  crisis_contacts: string | null;
-};
-
-type CreatedSurvey = Pick<Survey, "id" | "title">;
-
-type SurveySummary = {
-  survey_id: number;
-  title: string;
-  completed_interviews: number;
-  topics: {
-    name: string;
-    respondent_count: number;
-    strengths: string[];
-    problems: string[];
-    suggestions: string[];
-    quotes: string[];
-  }[];
-};
-
-async function readJson<T>(response: Response): Promise<T> {
-  const body = await response.text();
-  let data: unknown;
-  if (body.trim()) {
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const fields = new FormData(event.currentTarget);
+    setBusy(true);
+    setError("");
     try {
-      data = JSON.parse(body);
-    } catch {
-      throw new Error(
-        `Сервер вернул не JSON (HTTP ${response.status}). Проверьте, что backend запущен.`,
-      );
+      onLogin(await api<User>("/auth/login", "POST", {
+        username: String(fields.get("username")).trim(),
+        password: fields.get("password"),
+      }));
+    } catch (reason) {
+      setError(errorText(reason));
+    } finally {
+      setBusy(false);
     }
   }
-  if (!response.ok) {
-    const detail =
-      typeof data === "object" && data !== null && "detail" in data ? data.detail : null;
-    throw new Error(
-      typeof detail === "string"
-        ? detail
-        : `Ошибка сервера HTTP ${response.status}. Проверьте терминал backend.`,
-    );
+
+  return <main className="public-shell">
+    <Brand />
+    <section className="panel login-panel">
+      <span className="feature-icon"><Icon name="shield" size={25} /></span>
+      <h1>Вход в кабинет</h1>
+      <p className="muted">Используйте учётную запись организатора или администратора.</p>
+      <form className="stack" onSubmit={submit}>
+        <label>Логин<input name="username" required maxLength={64} autoComplete="username" /></label>
+        <label>Пароль<input name="password" required type="password" maxLength={128} autoComplete="current-password" /></label>
+        {error && <Notice error>{error}</Notice>}
+        <button className="button button-primary" type="submit" disabled={busy}>{busy ? "Входим…" : "Войти"}</button>
+      </form>
+    </section>
+  </main>;
+}
+
+function Workspace({ path, config, user, children }: { path: string; config: Config; user: User | null; children: ReactNode }) {
+  const [error, setError] = useState("");
+  const [leaving, setLeaving] = useState(false);
+  const section = path.startsWith("/admin") ? "Администрирование" : "Опросы";
+  async function logout() {
+    setLeaving(true);
+    setError("");
+    try {
+      await api("/auth/logout", "POST");
+      window.location.assign("/");
+    } catch (reason) {
+      setError(errorText(reason));
+      setLeaving(false);
+    }
   }
-  if (data === undefined) {
-    throw new Error(`Сервер вернул пустой ответ (HTTP ${response.status}).`);
-  }
-  return data as T;
+
+  return <div className="workspace">
+    <a className="skip-link" href="#main">К содержанию</a>
+    <aside className="rail">
+      <Brand href="/" />
+      <nav aria-label="Разделы кабинета">
+        <a href="/" aria-current={section === "Опросы" ? "page" : undefined}><Icon name="grid" size={18} />Опросы</a>
+        {user?.role === "admin" && <a href="/admin" aria-current={section === "Администрирование" ? "page" : undefined}><Icon name="shield" size={18} />Администрирование</a>}
+      </nav>
+      <div className="rail-profile">
+        <span className="avatar" aria-hidden="true">{user ? user.username.slice(0, 1).toUpperCase() : <Icon name="spark" size={17} />}</span>
+        <span className="profile-text"><strong>{user?.username ?? "Демо-режим"}</strong><small>{user?.role === "admin" ? "Администратор" : user ? "Организатор" : "Тестовые опросы"}</small></span>
+        {user && <button className="button button-quiet icon-button" type="button" aria-label="Выйти" onClick={logout} disabled={leaving}><Icon name="logout" size={17} /></button>}
+      </div>
+    </aside>
+    <div className="workspace-body">
+      <header className="topbar"><span>Кабинет</span><Icon name="next" size={14} /><strong>{section}</strong></header>
+      <main className="workspace-content" id="main">
+        {error && <Notice error>{error}</Notice>}
+        {config.provider === "fake" && config.auth_required && <Notice>Подключена демонстрационная модель. Используйте синтетические данные.</Notice>}
+        <Suspense fallback={<p role="status">Загружаем страницу…</p>}>{children}</Suspense>
+      </main>
+    </div>
+  </div>;
 }
 
 export default function App() {
-  const surveyId = /^\/s\/(\d+)\/?$/.exec(window.location.pathname)?.[1];
-  const resultsSurveyId = /^\/results\/(\d+)\/?$/.exec(window.location.pathname)?.[1];
-  const [survey, setSurvey] = useState<Survey | null>(null);
-  const [sessionId, setSessionId] = useState<number | null>(null);
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [draft, setDraft] = useState("");
+  const path = window.location.pathname.replace(/\/+$/, "") || "/";
+  const interviewId = /^\/s\/(\d+)$/.exec(path)?.[1];
+  const surveyId = /^\/surveys\/(\d+)(?:\/edit)?$/.exec(path)?.[1];
+  const resultsId = /^\/results\/(\d+)$/.exec(path)?.[1];
+  const [config, setConfig] = useState<Config>();
+  const [user, setUser] = useState<User | null>(null);
   const [error, setError] = useState("");
-  const [status, setStatus] = useState("проверяем…");
-  const [title, setTitle] = useState("");
-  const [goal, setGoal] = useState("");
-  const [questions, setQuestions] = useState(["", "", ""]);
-  const [createdSurvey, setCreatedSurvey] = useState<CreatedSurvey | null>(null);
-  const [summary, setSummary] = useState<SurveySummary | null>(null);
-  const [crisisContacts, setCrisisContacts] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [complete, setComplete] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const [invitationHash, setInvitationHash] = useState(window.location.hash);
 
   useEffect(() => {
-    if (!surveyId && !resultsSurveyId) {
-      fetch("/api/health")
-        .then((response) => readJson<{ version: string }>(response))
-        .then((data) => setStatus(`работает, версия ${data.version}`))
-        .catch(() => setStatus("не отвечает"));
-      return;
+    if (!interviewId) return;
+    const changeInvitation = () => setInvitationHash(window.location.hash);
+    window.addEventListener("hashchange", changeInvitation);
+    return () => window.removeEventListener("hashchange", changeInvitation);
+  }, [interviewId]);
+
+  useEffect(() => {
+    let live = true;
+    async function init() {
+      try {
+        const settings = await api<Config>("/config");
+        if (!live) return;
+        if (!interviewId && settings.auth_required) {
+          try {
+            const account = await api<User>("/auth/me");
+            if (live) setUser(account);
+          } catch (reason) {
+            if (!(reason instanceof ApiError && reason.status === 401)) throw reason;
+          }
+        }
+        if (live) setConfig(settings);
+      } catch (reason) {
+        if (live) setError(errorText(reason));
+      }
     }
+    void init();
+    return () => { live = false; };
+  }, [interviewId, attempt]);
 
-    const requestedSurveyId = surveyId ?? resultsSurveyId;
-    fetch(`/api/surveys/${requestedSurveyId}`)
-      .then((response) => readJson<Survey>(response))
-      .then(setSurvey)
-      .catch((reason: Error) => setError(reason.message));
-  }, [surveyId, resultsSurveyId]);
+  if (!config) return <main className="public-shell"><Brand />{error
+    ? <div className="stack"><Notice error>{error}</Notice><button className="button" type="button" onClick={() => { setError(""); setAttempt(attempt + 1); }}>Повторить</button></div>
+    : <p role="status">Загружаем приложение…</p>}</main>;
 
-  async function startInterview() {
-    if (!surveyId) return;
-    setLoading(true);
-    setError("");
-    try {
-      const started = await readJson<InterviewStarted>(
-        await fetch(`/api/surveys/${surveyId}/sessions`, { method: "POST" }),
-      );
-      setSessionId(started.session_id);
-      setMessages([{ role: "assistant", content: started.message }]);
-      setComplete(started.is_complete);
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Не удалось начать интервью.");
-    } finally {
-      setLoading(false);
-    }
-  }
+  if (interviewId) return <Suspense fallback={<main className="public-shell"><Brand /><p role="status">Загружаем интервью…</p></main>}><Interview key={invitationHash} token={invitationHash.slice(1)} surveyId={Number(interviewId)} secure={config.auth_required} demoModel={config.provider === "fake"} /></Suspense>;
+  if (config.auth_required && !user) return <Login onLogin={setUser} />;
 
-  async function sendMessage(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const content = draft.trim();
-    if (!sessionId || !content || loading || complete) return;
+  let page: ReactNode;
+  if (path === "/") page = <SurveyList />;
+  else if (path === "/surveys/new") page = <SurveyEditor demo={!config.auth_required} />;
+  else if (surveyId && path.endsWith("/edit")) page = <SurveyEditor surveyId={Number(surveyId)} demo={!config.auth_required} />;
+  else if (surveyId) page = <SurveyDetail surveyId={Number(surveyId)} demo={!config.auth_required} />;
+  else if (resultsId) page = <Results surveyId={Number(resultsId)} demo={!config.auth_required} />;
+  else if (path === "/admin" || path === "/admin/users") page = user?.role === "admin"
+    ? <Admin version={config.version} />
+    : <Empty icon="shield" title="Требуется доступ администратора"><a className="button" href="/">Вернуться к опросам</a></Empty>;
+  else page = <Empty title="Страница не найдена"><a className="button" href="/">Вернуться к опросам</a></Empty>;
 
-    setDraft("");
-    setError("");
-    setMessages((current) => [...current, { role: "user", content }]);
-    setLoading(true);
-    try {
-      const reply = await readJson<InterviewReply>(
-        await fetch(`/api/sessions/${sessionId}/messages`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ content }),
-        }),
-      );
-      setMessages((current) => [...current, { role: "assistant", content: reply.message }]);
-      setComplete(reply.is_complete);
-      setCrisisContacts(reply.is_crisis ? reply.crisis_contacts : null);
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Не удалось отправить ответ.");
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  async function createSurvey(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setError("");
-    setCreatedSurvey(null);
-    setLoading(true);
-    try {
-      const created = await readJson<CreatedSurvey>(
-        await fetch("/api/surveys", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ title, goal, questions }),
-        }),
-      );
-      setCreatedSurvey(created);
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Не удалось создать опрос.");
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  async function analyzeSurvey() {
-    if (!resultsSurveyId) return;
-    setError("");
-    setSummary(null);
-    setLoading(true);
-    try {
-      const result = await readJson<SurveySummary>(
-        await fetch(`/api/surveys/${resultsSurveyId}/analysis`, { method: "POST" }),
-      );
-      setSummary(result);
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Не удалось подготовить сводку.");
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  if (!surveyId && !resultsSurveyId) {
-    return (
-      <main className="main organizer">
-        <header className="organizer-header">
-          <p className="eyebrow">AI-интервьюер</p>
-          <h1>Создать опрос</h1>
-          <p className="muted">Сервер: {status}</p>
-        </header>
-        <form className="survey-form" onSubmit={createSurvey}>
-          <label>
-            Название
-            <input
-              maxLength={200}
-              onChange={(event) => setTitle(event.target.value)}
-              required
-              value={title}
-            />
-          </label>
-          <label>
-            Цель опроса
-            <textarea
-              maxLength={2000}
-              onChange={(event) => setGoal(event.target.value)}
-              required
-              rows={3}
-              value={goal}
-            />
-          </label>
-          <fieldset className="question-list">
-            <legend>Основные вопросы (3–5)</legend>
-            {questions.map((question, index) => (
-              <div className="question-row" key={index}>
-                <label>
-                  Вопрос {index + 1}
-                  <input
-                    onChange={(event) =>
-                      setQuestions((current) =>
-                        current.map((item, itemIndex) =>
-                          itemIndex === index ? event.target.value : item,
-                        ),
-                      )
-                    }
-                    required
-                    value={question}
-                  />
-                </label>
-                {questions.length > 3 && (
-                  <button
-                    className="secondary-button"
-                    onClick={() =>
-                      setQuestions((current) => current.filter((_, itemIndex) => itemIndex !== index))
-                    }
-                    type="button"
-                  >
-                    Удалить
-                  </button>
-                )}
-              </div>
-            ))}
-            {questions.length < 5 && (
-              <button
-                className="secondary-button"
-                onClick={() => setQuestions((current) => [...current, ""])}
-                type="button"
-              >
-                Добавить вопрос
-              </button>
-            )}
-          </fieldset>
-          <button type="submit" disabled={loading}>
-            {loading ? "Сохраняем…" : "Сохранить опрос"}
-          </button>
-        </form>
-        {error && <p className="error" role="alert">{error}</p>}
-        {createdSurvey && (
-          <section className="published-survey" aria-live="polite">
-            <h2>Опрос «{createdSurvey.title}» создан</h2>
-            <p>Ссылка для респондентов:</p>
-            <a href={`/s/${createdSurvey.id}`}>
-              {`${window.location.origin}/s/${createdSurvey.id}`}
-            </a>
-            <p>
-              <a href={`/results/${createdSurvey.id}`}>Открыть страницу результатов</a>
-            </p>
-          </section>
-        )}
-      </main>
-    );
-  }
-
-  if (resultsSurveyId) {
-    if (!survey) {
-      return (
-        <main className="main">
-          <h1>Результаты опроса</h1>
-          <p className={error ? "error" : "muted"}>{error || "Загружаем опрос…"}</p>
-        </main>
-      );
-    }
-
-    return (
-      <main className="main results">
-        <a href="/">← К созданию опроса</a>
-        <p className="eyebrow">Результаты</p>
-        <h1>{survey.title}</h1>
-        <p className="muted">{survey.goal}</p>
-        <button type="button" onClick={analyzeSurvey} disabled={loading}>
-          {loading ? "Анализируем…" : "Проанализировать"}
-        </button>
-        {error && <p className="error" role="alert">{error}</p>}
-        {summary && (
-          <section className="summary" aria-live="polite">
-            <p>Завершено интервью: {summary.completed_interviews}</p>
-            {summary.topics.length === 0 ? (
-              <p>В интервью пока не выделены темы.</p>
-            ) : (
-              summary.topics.map((topic, index) => (
-                <article className="topic-card" key={`${topic.name}-${index}`}>
-                  <h2>{topic.name}</h2>
-                  <p>Респондентов: {topic.respondent_count}</p>
-                  {topic.strengths.length > 0 && (
-                    <>
-                      <h3>Сильные стороны</h3>
-                      <ul>{topic.strengths.map((item, itemIndex) => <li key={itemIndex}>{item}</li>)}</ul>
-                    </>
-                  )}
-                  {topic.problems.length > 0 && (
-                    <>
-                      <h3>Проблемы</h3>
-                      <ul>{topic.problems.map((item, itemIndex) => <li key={itemIndex}>{item}</li>)}</ul>
-                    </>
-                  )}
-                  {topic.suggestions.length > 0 && (
-                    <>
-                      <h3>Предложения</h3>
-                      <ul>{topic.suggestions.map((item, itemIndex) => <li key={itemIndex}>{item}</li>)}</ul>
-                    </>
-                  )}
-                  {topic.quotes.length > 0 && (
-                    <>
-                      <h3>Цитаты</h3>
-                      {topic.quotes.map((quote, quoteIndex) => (
-                        <blockquote key={quoteIndex}>{quote}</blockquote>
-                      ))}
-                    </>
-                  )}
-                </article>
-              ))
-            )}
-          </section>
-        )}
-      </main>
-    );
-  }
-
-  if (!survey) {
-    return (
-      <main className="main">
-        <h1>AI-интервьюер</h1>
-        <p className={error ? "error" : "muted"}>{error || "Загружаем опрос…"}</p>
-      </main>
-    );
-  }
-
-  return (
-    <main className="main interview">
-      <header className="interview-header">
-        <p className="eyebrow">Интервью</p>
-        <h1>{survey.title}</h1>
-        <p className="muted">{survey.goal}</p>
-      </header>
-
-      {!sessionId ? (
-        <section className="consent" aria-labelledby="consent-heading">
-          <h2 id="consent-heading">Перед началом</h2>
-          <p>
-            Участие добровольное. Ответы сохраняются для подготовки сводки по опросу.
-            Не указывайте в сообщениях личные данные.
-          </p>
-          <button type="button" onClick={startInterview} disabled={loading}>
-            {loading ? "Начинаем…" : "Согласен(на), начать"}
-          </button>
-        </section>
-      ) : (
-        <section className="chat" aria-label="Чат интервью">
-          <div className="messages" aria-live="polite">
-            {messages.map((message, index) => (
-              <p className={`message ${message.role}`} key={`${index}-${message.role}`}>
-                {message.content}
-              </p>
-            ))}
-            {loading && <p className="muted">Интервьюер готовит ответ…</p>}
-          </div>
-          {complete ? (
-            !crisisContacts && (
-              <p className="completion">Спасибо, что поделились своим мнением.</p>
-            )
-          ) : (
-            <form className="reply-form" onSubmit={sendMessage}>
-              <label className="visually-hidden" htmlFor="reply">
-                Ваш ответ
-              </label>
-              <textarea
-                id="reply"
-                maxLength={2000}
-                onChange={(event) => setDraft(event.target.value)}
-                placeholder="Напишите ответ…"
-                required
-                rows={3}
-                value={draft}
-              />
-              <button type="submit" disabled={loading || !draft.trim()}>
-                Отправить
-              </button>
-            </form>
-          )}
-        </section>
-      )}
-      {crisisContacts && (
-        <aside className="crisis-notice" role="alert">
-          <h2>Пожалуйста, обратитесь за поддержкой</h2>
-          <p>Психологическая служба ГУАП:</p>
-          <p>{crisisContacts}</p>
-        </aside>
-      )}
-      {error && <p className="error" role="alert">{error}</p>}
-    </main>
-  );
+  return <Workspace path={path} config={config} user={user}>{page}</Workspace>;
 }
