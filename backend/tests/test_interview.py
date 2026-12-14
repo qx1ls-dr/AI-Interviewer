@@ -1,3 +1,4 @@
+import json
 from collections.abc import Sequence
 
 from fastapi.testclient import TestClient
@@ -29,9 +30,25 @@ def test_unclear_answers_include_short_and_vague_text() -> None:
 def test_interview_follows_question_order_and_limits_clarification() -> None:
     provider = RecordingFakeProvider(
         [
-            "Первый вопрос?",
-            "Что именно вам понравилось?",
-            "Второй вопрос?",
+            "Что вам запомнилось?",
+            json.dumps(
+                {
+                    "answer_type": "vague",
+                    "action": "clarify",
+                    "question": "Что именно вам запомнилось?",
+                    "covered_topics": [],
+                    "reason_code": "needs_detail",
+                }
+            ),
+            json.dumps(
+                {
+                    "answer_type": "clear",
+                    "action": "next",
+                    "question": None,
+                    "covered_topics": ["Практика"],
+                    "reason_code": "sufficient",
+                }
+            ),
         ]
     )
     app = create_app(database_url="sqlite://", llm_provider=provider)
@@ -51,20 +68,20 @@ def test_interview_follows_question_order_and_limits_clarification() -> None:
         started = client.post(f"/api/surveys/{survey_id}/sessions")
         assert started.status_code == 201
         session_id = started.json()["session_id"]
-        assert started.json()["message"] == "Первый вопрос?"
+        assert started.json()["message"] == "Что вам запомнилось?"
 
         clarification = client.post(
             f"/api/sessions/{session_id}/messages",
             json={"content": "Нормально."},
         )
-        assert clarification.json()["message"] == "Что именно вам понравилось?"
+        assert clarification.json()["message"] == "Что именно вам запомнилось?"
         assert clarification.json()["is_complete"] is False
 
         next_question = client.post(
             f"/api/sessions/{session_id}/messages",
             json={"content": "Мне понравилось."},
         )
-        assert next_question.json()["message"] == "Второй вопрос?"
+        assert next_question.json()["message"] == "Что стоит улучшить?"
         assert next_question.json()["is_complete"] is False
 
         finished = client.post(
@@ -98,11 +115,13 @@ def test_interview_follows_question_order_and_limits_clarification() -> None:
             "assistant",
         ]
         assert messages[1].content == "Нормально."
-        assert all(
-            "Нормально." not in message["content"]
-            for request in provider.requests
-            for message in request
-        )
+        assert len(provider.requests) == 3
+        first_answer = json.loads(provider.requests[1][-1]["content"])
+        assert first_answer["answer"] == "Нормально."
+        assert first_answer["current_question"] == "Что запомнилось?"
+        final_answer = json.loads(provider.requests[2][-1]["content"])
+        assert final_answer["answer"] == "Нужно добавить больше практических занятий."
+        assert final_answer["current_question"] == "Что стоит улучшить?"
 
 
 def test_interviewer_message_contains_at_most_one_question() -> None:
