@@ -1,0 +1,19 @@
+# Публичный Nginx на хосте. Замените домен и пути к сертификатам сайта.
+server {
+    listen 80;
+    server_name survey.example.org;
+    return 308 https://survey.example.org$request_uri;
+}
+server {
+    listen 443 ssl;
+    server_name survey.example.org;
+    ssl_certificate /etc/letsencrypt/live/survey.example.org/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/survey.example.org/privkey.pem;
+    access_log off;
+    location / {
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_read_timeout 105s;
+        proxy_pass http://127.0.0.1:8080;
+    }
+}
