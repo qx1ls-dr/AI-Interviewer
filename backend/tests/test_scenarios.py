@@ -14,7 +14,7 @@ from tests.test_reports import ANALYSIS, URL, client_for, seed
         ("Нормально", True),
         ("Хорошо", True),
         ("Плохо", True),
-        ("Не знаю", True),
+        ("Не знаю", False),
         ("Без изменений", True),
         ("Вроде неплохо", True),
         ("Не уверен", True),

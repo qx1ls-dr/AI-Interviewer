@@ -1,6 +1,7 @@
 """Кабинет организатора, публикация и одноразовые приглашения."""
 
 import json
+import re
 import secrets
 from datetime import UTC, datetime
 from pathlib import Path
@@ -13,6 +14,7 @@ from sqlalchemy.orm import Session
 from app.analysis.summary import has_answer
 from app.api.dependencies import DatabaseDependency, LLMProviderDependency
 from app.api.policy import actor, audit, check_open, digest, owned
+from app.interview.rules import OPTIONS, question_key
 from app.llm.fake import FakeProvider
 from app.models import InterviewSession, Survey
 from app.privacy.anonymize import anonymize_text
@@ -42,6 +44,28 @@ class Questions(BaseModel):
         if any(not q.strip() or len(q) > 500 for q in values):
             raise ValueError("Вопрос должен содержать от 1 до 500 символов")
         return [q.strip() for q in values]
+
+
+class GeneratedQuestions(Questions):
+    """Проверяем предложения модели, сохраняя ручные формулировки организатора."""
+
+    @field_validator("questions")
+    @classmethod
+    def open_questions(cls, values):
+        result = {}
+        for value in values:
+            # Модель иногда дописывает к открытому вопросу список подсказок.
+            text = re.sub(r"\s*\([^()]*?(?:,|\bили\b)[^()]*\)\s*\?$", "?", value)
+            if text.count("?") != 1 or not text.endswith("?") or OPTIONS.search(text):
+                continue
+            if re.search(r"\bи (?:что|как|какие|почему|насколько)\b", text, re.I):
+                continue
+            key = question_key(text)
+            if key:
+                result.setdefault(key, text)
+        if len(result) < 3:
+            raise ValueError("Нужны три разных открытых вопроса")
+        return list(result.values())
 
 
 class Goal(BaseModel):
@@ -224,7 +248,7 @@ async def generate(
             {"role": "system", "content": PLAN_PROMPT},
             {"role": "user", "content": json.dumps(data, ensure_ascii=False)},
         ],
-        Questions,
+        GeneratedQuestions,
     )
 
 

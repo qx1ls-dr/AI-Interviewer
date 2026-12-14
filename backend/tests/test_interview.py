@@ -21,9 +21,11 @@ class RecordingFakeProvider(FakeProvider):
         return await super().get_response(messages)
 
 
-def test_unclear_answers_include_short_and_vague_text() -> None:
+def test_unclear_answers_depend_on_meaning_instead_of_length() -> None:
     assert is_unclear_answer("Нормально.")
     assert is_unclear_answer("Мне понравилось")
+    assert not is_unclear_answer("Учебники и презентации")
+    assert not is_unclear_answer("Вечером")
     assert not is_unclear_answer("Мне понравились практические занятия")
 
 
@@ -35,7 +37,7 @@ def test_interview_follows_question_order_and_limits_clarification() -> None:
                 {
                     "answer_type": "vague",
                     "action": "clarify",
-                    "question": "Что именно вам запомнилось?",
+                    "question": "Какое задание вам запомнилось?",
                     "covered_topics": [],
                     "reason_code": "needs_detail",
                 }
@@ -74,7 +76,7 @@ def test_interview_follows_question_order_and_limits_clarification() -> None:
             f"/api/sessions/{session_id}/messages",
             json={"content": "Нормально."},
         )
-        assert clarification.json()["message"] == "Что именно вам запомнилось?"
+        assert clarification.json()["message"] == "Какое задание вам запомнилось?"
         assert clarification.json()["is_complete"] is False
 
         next_question = client.post(

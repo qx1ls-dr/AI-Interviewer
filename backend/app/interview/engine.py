@@ -8,7 +8,14 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.interview.rules import fallback_clarification, is_refusal, is_unclear_answer
+from app.interview.rules import (
+    acknowledge,
+    adds_unwanted_detail,
+    fallback_clarification,
+    is_refusal,
+    is_unclear_answer,
+    question_key,
+)
 from app.llm.provider import ChatMessage, LLMProvider, LLMResponseError
 from app.privacy.anonymize import anonymize_text
 
@@ -30,7 +37,7 @@ class AnswerAssessment(BaseModel):
     action: Literal["clarify", "next"]
     question: str | None = Field(max_length=400)
     covered_topics: list[str] = Field(max_length=5)
-    reason_code: Literal["sufficient", "needs_detail", "off_topic", "refusal"]
+    reason_code: Literal["sufficient", "needs_detail", "useful_gap", "off_topic", "refusal"]
 
 
 def _messages(prompt_name: str, payload: dict[str, object]) -> list[ChatMessage]:
@@ -69,12 +76,10 @@ async def formulate_question(
         {"goal": anonymize_text(goal), "question": planned, "clarification": clarification},
     )
     response = await provider.get_response(messages)
-    return _one_question(response) or (fallback_clarification(0) if clarification else planned)
-
-
-def _question_key(question: str) -> str:
-    first = anonymize_text(question).partition("?")[0]
-    return " ".join(re.findall(r"\w+", first.casefold().replace("ё", "е")))
+    candidate = _one_question(response)
+    if candidate and not adds_unwanted_detail(candidate, planned, goal):
+        return candidate
+    return fallback_clarification(0) if clarification else planned
 
 
 async def _suggest_clarification(
@@ -112,15 +117,22 @@ async def _suggest_clarification(
     try:
         assessment = await provider.get_json_response(messages, AnswerAssessment)
     except LLMResponseError:
-        return fallback_clarification(clarification_count) if is_unclear_answer(answer) else None
+        return (
+            fallback_clarification(0)
+            if not clarification_count and is_unclear_answer(answer)
+            else None
+        )
 
-    if (
-        assessment.action != "clarify"
-        or assessment.answer_type not in {"vague", "off_topic"}
-        or assessment.reason_code not in {"needs_detail", "off_topic"}
-    ):
+    if assessment.action != "clarify" or (assessment.answer_type, assessment.reason_code) not in {
+        ("vague", "needs_detail"),
+        ("off_topic", "off_topic"),
+        ("clear", "useful_gap"),
+    }:
         return None
-    return _one_question(assessment.question or "") or fallback_clarification(clarification_count)
+    candidate = _one_question(assessment.question or "")
+    if not candidate or adds_unwanted_detail(candidate, question, goal):
+        return None
+    return candidate
 
 
 async def get_next_interviewer_message(
@@ -137,7 +149,13 @@ async def get_next_interviewer_message(
     """Принимает историю до текущего ответа, возвращает реплику и новое состояние."""
     limit = min(2, max(0, max_clarifications))
     history = history or []
-    if clarification_count < limit and not is_refusal(answer):
+    asked = (
+        history[-1]["content"]
+        if history and history[-1]["role"] == "assistant"
+        else questions[current_question_index]
+    )
+    acknowledgement = acknowledge(answer, asked)
+    if not acknowledgement and clarification_count < limit and not is_refusal(answer):
         clarification = await _suggest_clarification(
             provider,
             questions[current_question_index],
@@ -149,16 +167,17 @@ async def get_next_interviewer_message(
         )
         if clarification:
             # Модель не должна повторить ни заданный вопрос, ни вопрос из плана.
-            blocked = {_question_key(question) for question in questions}
+            blocked = {question_key(anonymize_text(question)) for question in questions}
             blocked.update(
-                _question_key(message["content"])
+                question_key(message["content"])
                 for message in history
                 if message["role"] == "assistant"
             )
-            if _question_key(clarification) not in blocked:
+            if question_key(clarification) not in blocked:
                 return clarification, current_question_index, clarification_count + 1, False
 
     next_index = current_question_index + 1
     if next_index >= len(questions):
-        return THANK_YOU_MESSAGE, next_index, 0, True
-    return _planned_question(questions[next_index]), next_index, 0, False
+        return (acknowledgement + " " + THANK_YOU_MESSAGE).strip(), next_index, 0, True
+    next_question = _planned_question(questions[next_index])
+    return (acknowledgement + " " + next_question).strip(), next_index, 0, False
