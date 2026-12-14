@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, feature/gigachat-mvp]
   pull_request:
 
 permissions:
@@ -30,6 +30,9 @@ jobs:
           uv run ruff format --check .
       - name: Pytest
         run: uv run pytest -q
+      - name: Optional clustering
+        if: matrix.python == '3.12'
+        run: uv run --with-requirements requirements-discovery.txt pytest -q tests/test_discovery.py
 
   frontend:
     name: Frontend
@@ -47,10 +50,26 @@ jobs:
       - run: npm ci
       - run: npm run lint
       - run: npm run build
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - run: uv sync --frozen --project ../backend
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:e2e
 
   docker:
-    name: Docker image
+    name: Docker integration
     runs-on: ubuntu-latest
+    env:
+      APP_ENV: test
+      LLM_PROVIDER: fake
+      ADMIN_PASSWORD: SyntheticSmokeOnly2026
+      POSTGRES_PASSWORD: SyntheticDBOnly2026
+      IDENTITY_DB_PASSWORD: SyntheticIdentityOnly2026
+      ANALYTICS_DB_PASSWORD: SyntheticAnalyticsOnly2026
     steps:
       - uses: actions/checkout@v4
-      - run: docker build -t ai-interviewer-backend ./backend
+      - run: docker compose up -d --wait --build
+      - run: docker compose exec -T backend python - < infra/smoke.py
+      - if: always()
+        run: docker compose down
