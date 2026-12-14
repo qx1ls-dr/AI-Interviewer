@@ -67,42 +67,49 @@ async def analyze_survey_endpoint(
     survey = owned(database, request, survey_id)
     protected = request.app.state.auth_required
     settings = request.app.state.settings
-    plan = database.get(Plan, survey_id, with_for_update=True)
-    status = _status(database, survey, plan, protected)
-    if status.state in {"analyzing", "ready", "archived"}:
-        return status
-    if status.completed_interviews < status.threshold:
-        raise HTTPException(400, f"Нужно не менее {status.threshold} завершённых интервью")
-
-    # В локальном демо допускается предварительный просмотр без закрытия и кэша.
-    if not protected and (not plan or plan.state == "published"):
-        return await analyze_survey(database, provider, survey, model=settings.gigachat_model)
-
     job_id = uuid4().hex
-    claimed = database.execute(
-        update(Plan)
-        .where(Plan.survey_id == survey_id, Plan.state.in_(["closed", "error"]))
-        .values(state="analyzing", job_id=job_id, report=None, analyzed_at=None)
-    )
-    if not claimed.rowcount:
-        raise HTTPException(409, "Опрос недоступен для анализа")
 
     def dispatch():
-        # Освобождаем блокировку плана прямо в потоке постановки задачи.
-        # Конкурирующий запрос может ожидать её в основном цикле событий.
+        # Захват блокировки, проверка, постановка и фиксация выполняются
+        # в одном потоке, не блокируя цикл событий конкурирующего запроса.
         try:
+            plan = database.get(Plan, survey_id, with_for_update=True)
+            status = _status(database, survey, plan, protected)
+            if status.state in {"analyzing", "ready", "archived"}:
+                database.rollback()
+                return status, False
+            if status.completed_interviews < status.threshold:
+                raise HTTPException(400, f"Нужно не менее {status.threshold} завершённых интервью")
+
+            if not protected and (not plan or plan.state == "published"):
+                database.rollback()
+                return status, True
+
+            claimed = database.execute(
+                update(Plan)
+                .where(Plan.survey_id == survey_id, Plan.state.in_(["closed", "error"]))
+                .values(state="analyzing", job_id=job_id, report=None, analyzed_at=None)
+            )
+            if not claimed.rowcount:
+                raise HTTPException(409, "Опрос недоступен для анализа")
             audit(request, "analysis_started", survey_id)
             if settings.redis_url:
                 enqueue(settings.redis_url, survey_id, job_id, protected)
             database.commit()
+            status.state = "analyzing"
+            return status, not settings.redis_url
+        except HTTPException:
+            database.rollback()
+            raise
         except Exception:
             database.rollback()
             raise HTTPException(503, "Не удалось запустить анализ. Повторите запуск.") from None
 
-    await run_in_threadpool(dispatch)
-    if settings.redis_url:
-        status.state = "analyzing"
+    status, run_locally = await run_in_threadpool(dispatch)
+    if not run_locally:
         return status
+    if status.state == "published":
+        return await analyze_survey(database, provider, survey, model=settings.gigachat_model)
     try:
         return await process_analysis(
             database,
