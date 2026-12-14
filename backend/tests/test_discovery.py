@@ -6,10 +6,19 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from gigachat.exceptions import ResponseError
 from sqlalchemy.orm import Session
 
 from app.database import create_database_engine, create_tables
-from app.discovery import EmbeddingsProvider, Label, clusters, observations, proposals, review
+from app.discovery import (
+    EmbeddingsProvider,
+    EmbeddingsUnavailableError,
+    Label,
+    clusters,
+    observations,
+    proposals,
+    review,
+)
 from app.llm.gigachat import GigaChatResponseError
 from app.models import InterviewSession, Survey
 from app.records import Participation, Plan
@@ -126,6 +135,13 @@ def test_embeddings_order_usage_and_dimensions():
     with pytest.raises(ValueError):
         asyncio.run(client.embed(["группа 1234"]))
     assert client._client.aembeddings.await_count == 2
+    client._client.aembeddings.side_effect = ResponseError(
+        "https://api.giga.chat/v1/embeddings", 402, b"private-body", None
+    )
+    with pytest.raises(EmbeddingsUnavailableError, match="HTTP 402") as error:
+        asyncio.run(client.embed(batch))
+    assert "private-body" not in str(error.value)
+    assert client._client.aembeddings.await_count == 3
 
 
 def test_clustering_with_optional_dependency():

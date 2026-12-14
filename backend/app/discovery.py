@@ -12,6 +12,7 @@ from importlib import import_module
 from pathlib import Path
 
 from gigachat import GigaChat
+from gigachat.exceptions import ResponseError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
@@ -31,6 +32,10 @@ MAX_TEXTS = 1000
 class Label(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str | None = Field(max_length=60, pattern=r"^[а-яёА-ЯЁ]+( [а-яёА-ЯЁ]+){1,5}$")
+
+
+class EmbeddingsUnavailableError(RuntimeError):
+    """Отдельная диагностика отказа Embeddings без вывода заголовков SDK."""
 
 
 class EmbeddingsProvider(GigaChatProvider):
@@ -54,7 +59,15 @@ class EmbeddingsProvider(GigaChatProvider):
                 max_retries=0,
                 timeout=18,
             )
-        response = await self._client.aembeddings([m["content"] for m in messages], self.model)
+        try:
+            response = await self._client.aembeddings([m["content"] for m in messages], self.model)
+        except ResponseError as error:
+            if error.status_code == 402:
+                raise EmbeddingsUnavailableError(
+                    "GigaChat Embeddings вернул HTTP 402. Проверьте доступ к модели "
+                    "и остаток токенов для векторизации в кабинете проекта."
+                ) from None
+            raise
         items = sorted(response.data, key=lambda x: x.index)
         self._usage = (sum(x.usage.prompt_tokens for x in items), 0)
         self.tokens += self._usage[0]
@@ -257,6 +270,8 @@ def main():
     try:
         with privacy_scope(configure_privacy(get_settings())):
             print(json.dumps(asyncio.run(run(args)), ensure_ascii=False, indent=2))
+    except EmbeddingsUnavailableError as error:
+        raise SystemExit(str(error)) from None
     except Exception:
         raise SystemExit(
             "Поиск прерван. Проверьте готовность отчёта, настройки GigaChat, "
