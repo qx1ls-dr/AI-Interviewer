@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
 from app.llm.provider import CallBudget, ChatMessage, LLMProvider, attempts
-from app.llm.queue import LocalQueue, QueueBusyError, RedisQueue, background, slot
+from app.llm.queue import QueueBusyError, RedisQueue, background, local_queue, slot
 from app.records import Plan, Usage
 
 logger = logging.getLogger("uvicorn.error")
@@ -132,11 +132,11 @@ class GigaChatProvider(LLMProvider):
 
     async def _generate(self, messages, budget):
         if self._queue is None:
-            self._queue = LocalQueue()
+            self._queue = local_queue(self._credentials)
         while budget.remaining > 0:
             delay = RATE_LIMIT_RETRY_DELAY_SECONDS * 2 ** (3 - budget.remaining)
             queued = time.monotonic()
-            async with slot(self._queue) as lease:
+            async with slot(self._queue, budget.started) as lease:
                 sid = survey_context.get()
                 self._quota(sid)
                 start = time.monotonic()
@@ -151,8 +151,10 @@ class GigaChatProvider(LLMProvider):
                     delay = lease.cooldown = max(delay, retry_seconds(e))
                     if not budget.remaining or delay > 20:
                         raise GigaChatRateLimitError("Лимит GigaChat") from None
-                except (httpx.TransportError, TimeoutError, ServerError):
-                    if not budget.remaining:
+                except (httpx.TransportError, TimeoutError, ServerError) as e:
+                    if isinstance(e, ServerError) and (pause := retry_seconds(e)):
+                        delay = lease.cooldown = max(delay, pause)
+                    if not budget.remaining or delay > 20:
                         raise GigaChatResponseError("Сервис временно недоступен") from None
                 except (GigaChatException, httpx.HTTPError, ValueError):
                     raise GigaChatResponseError("Проверьте параметры GigaChat") from None

@@ -9,7 +9,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from gigachat.exceptions import RateLimitError
+from gigachat.exceptions import RateLimitError, ServerError
 from redis.asyncio import Redis
 from redis.exceptions import ConnectionError as RedisConnectionError
 from sqlalchemy.orm import Session
@@ -132,7 +132,8 @@ def test_redis_stale_waiter_and_late_release():
 
 
 @pytest.mark.parametrize("distributed", [False, True])
-def test_429_pauses_every_client_and_retries_last(distributed, monkeypatch):
+@pytest.mark.parametrize(("error", "status"), [(RateLimitError, 429), (ServerError, 503)])
+def test_retry_after_pauses_every_client_and_retries_last(distributed, error, status, monkeypatch):
     monkeypatch.setattr("app.llm.gigachat.RATE_LIMIT_RETRY_DELAY_SECONDS", 0)
     monkeypatch.setattr("app.llm.queue.POLL_SECONDS", 0.01)
 
@@ -146,17 +147,18 @@ def test_429_pauses_every_client_and_retries_last(distributed, monkeypatch):
             if len(calls) == 1:
                 entered.set()
                 await resume.wait()
-                raise RateLimitError("test", 429, b"", httpx.Headers({"Retry-After": "0.15"}))
+                raise error("test", status, b"", httpx.Headers({"Retry-After": "0.15"}))
             return "OK"
 
         async with queues(distributed) as (api, worker, redis):
             a, b = [GigaChatProvider(Settings(gigachat_credentials="test")) for _ in range(2)]
-            a._queue, b._queue = api, worker
+            if distributed:
+                a._queue, b._queue = api, worker
             a._request = b._request = request
             first = asyncio.create_task(a.get_response([{"role": "user", "content": "one"}]))
             await entered.wait()
             second = asyncio.create_task(b.get_response([{"role": "user", "content": "two"}]))
-            while not (await redis.llen(api.keys[0]) if redis else api.live):
+            while not (await redis.llen(api.keys[0]) if redis else a._queue.live):
                 await asyncio.sleep(0.001)
             started = time.monotonic()
             resume.set()
@@ -183,7 +185,8 @@ def test_redis_down_does_not_bypass_queue():
         asyncio.run(run())
 
 
-def test_deadline_expires_without_charging_attempt(monkeypatch):
+def test_deadline_expires_without_charging_attempt(monkeypatch, caplog):
+    caplog.set_level("INFO", logger="uvicorn.error")
     monkeypatch.setattr("app.llm.gigachat.INTERACTIVE_TIMEOUT", 0.05)
     provider = GigaChatProvider(Settings(gigachat_credentials="test"))
     provider._queue = LocalQueue()
@@ -201,6 +204,7 @@ def test_deadline_expires_without_charging_attempt(monkeypatch):
         assert provider._queue.owner is None
 
     asyncio.run(run())
+    assert "api_ms=0" in caplog.text and "admitted=False" in caplog.text
 
 
 def test_parallel_interviews_and_retry(tmp_path, monkeypatch):

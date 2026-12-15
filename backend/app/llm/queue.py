@@ -1,15 +1,19 @@
 """Один вызов на ключ GigaChat. Очередь хранит только случайные номера заявок."""
 
 import asyncio
+import hashlib
+import logging
 import time
 from collections import deque
 from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 from redis.exceptions import RedisError
 
+logger = logging.getLogger("uvicorn.error")
 CAPACITY = 64
 BURST = 5
 POLL_SECONDS = 0.1
@@ -69,6 +73,15 @@ class LocalQueue:
             if ticket in lane:
                 lane.remove(ticket)
         self.changed.set()
+
+
+_local_queues = WeakValueDictionary()
+
+
+def local_queue(credentials: str) -> LocalQueue:
+    # Клиенты чата и векторизации с одним ключом делят очередь в цикле API.
+    key = asyncio.get_running_loop(), hashlib.sha256(credentials.encode()).digest()
+    return _local_queues.setdefault(key, LocalQueue())
 
 
 # Redis выполняет каждую проверку и выдачу права на вызов атомарно.
@@ -147,7 +160,9 @@ class Lease:
 
 
 @asynccontextmanager
-async def slot(queue):
+async def slot(queue, started=None):
+    queued = time.monotonic()
+    acquired = False
     lease = Lease()
     ticket = uuid4().hex
     batch = background.get()
@@ -156,8 +171,17 @@ async def slot(queue):
             await queue.acquire(ticket, batch)
         except RedisError:
             raise QueueBusyError from None
+        acquired = True
         yield lease
     finally:
+        if not acquired:
+            end = time.monotonic()
+            logger.info(
+                "gigachat background=%s queue_ms=%d api_ms=0 total_ms=%d error=True admitted=False",
+                batch,
+                (end - queued) * 1000,
+                (end - (started or queued)) * 1000,
+            )
         # При потере связи у слота и заявки есть срок жизни. Успешный ответ сохраняем.
         with suppress(RedisError):
             await queue.release(ticket, batch, lease.cooldown)

@@ -65,8 +65,7 @@ def test_provider_factory_uses_fake_by_default() -> None:
 
 def test_gigachat_retries_once_after_rate_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     class RateLimitedProvider(GigaChatProvider):
-        def __init__(self) -> None:
-            self.calls = 0
+        calls = 0
 
         async def _request(self, messages: Sequence[ChatMessage]) -> str:
             del messages
@@ -76,7 +75,7 @@ def test_gigachat_retries_once_after_rate_limit(monkeypatch: pytest.MonkeyPatch)
             return "ответ"
 
     monkeypatch.setattr("app.llm.gigachat.RATE_LIMIT_RETRY_DELAY_SECONDS", 0)
-    provider = RateLimitedProvider()
+    provider = RateLimitedProvider(Settings(gigachat_credentials="test"))
     messages: list[ChatMessage] = [{"role": "user", "content": "вопрос"}]
 
     response = asyncio.run(provider.get_response(messages))
