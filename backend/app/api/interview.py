@@ -1,7 +1,9 @@
 """Сессия участника и повторяемые команды чата."""
 
+import asyncio
 import json
 import secrets
+from contextlib import asynccontextmanager
 from pathlib import Path
 from uuid import uuid4
 
@@ -15,6 +17,7 @@ from app.api.dependencies import CrisisContactsDependency, DatabaseDependency, L
 from app.api.policy import access_session, check_open, digest
 from app.interview.engine import THANK_YOU_MESSAGE, formulate_question, get_next_interviewer_message
 from app.llm.fake import FakeProvider
+from app.llm.queue import QueueBusyError
 from app.models import InterviewSession, Message, Survey
 from app.privacy.anonymize import anonymize_text
 from app.privacy.crisis import CRISIS_MESSAGE, contains_crisis_phrase
@@ -50,6 +53,20 @@ class Summary(BaseModel):
 
 class Confirm(Summary):
     rating: int | None = Field(default=None, ge=1, le=5)
+
+
+@asynccontextmanager
+async def exclusive(request, kind, key):
+    # Один локальный замок на активную сессию или старт опроса, без коллизий по ID.
+    lock = request.app.state.locks.setdefault((kind, key), asyncio.Lock())
+    limit = asyncio.timeout(85)
+    try:
+        async with limit, lock:
+            yield
+    except TimeoutError:
+        if limit.expired():
+            raise QueueBusyError from None
+        raise
 
 
 def load(db, request, sid):
@@ -90,7 +107,7 @@ async def start_interview(
     protected = request.app.state.auth_required or bool(form.token)
     if protected and (not form.consent or not form.token or not 32 <= len(browser) <= 128):
         raise HTTPException(403, "Нужны приглашение и согласие")
-    async with request.app.state.locks[survey_id % 64]:
+    async with exclusive(request, "survey", survey_id):
         survey = database.get(Survey, survey_id)
         if not survey or not survey.questions:
             raise HTTPException(404, "Опрос не найден")
@@ -113,7 +130,15 @@ async def start_interview(
                 invite_id = item.id
         question, goal = survey.questions[0], survey.goal
         database.rollback()
-        text = await formulate_question(provider, question, goal=goal)
+        # Здесь ещё нет истории участника. Для одного плана нужна одна формулировка.
+        cache = request.app.state.openings
+        key = digest(json.dumps([survey_id, question, goal], ensure_ascii=False))
+        if key not in cache:
+            cache[key] = await formulate_question(provider, question, goal=goal)
+            if len(cache) > 128:
+                cache.popitem(last=False)
+        cache.move_to_end(key)
+        text = cache[key]
         check_open(database.get(Plan, survey_id, with_for_update=True))
         session = InterviewSession(survey_id=survey_id)
         if protected:
@@ -173,7 +198,7 @@ async def send_message(
     provider: LLMProviderDependency,
     crisis_contacts: CrisisContactsDependency,
 ):
-    async with request.app.state.locks[session_id % 64]:
+    async with exclusive(request, "session", session_id):
         s, p, survey, plan = load(database, request, session_id)
         secure = request.app.state.auth_required
         if secure and (not form.client_message_id or form.version is None):
@@ -292,7 +317,7 @@ async def send_message(
 async def finish(
     session_id: int, request: Request, database: DatabaseDependency, provider: LLMProviderDependency
 ):
-    async with request.app.state.locks[session_id % 64]:
+    async with exclusive(request, "session", session_id):
         s, p, survey, plan = load(database, request, session_id)
         if p.status not in {"active", "review"} or p.pending:
             raise HTTPException(409, "Нельзя завершить интервью на этом шаге")
@@ -308,6 +333,8 @@ async def finish(
         elif isinstance(provider, FakeProvider):
             summary = " ".join(answers)[:2000]
         else:
+            version = p.version
+            database.rollback()
             draft = await provider.get_json_response(
                 [
                     {"role": "system", "content": RECAP},
@@ -315,6 +342,12 @@ async def finish(
                 ],
                 Summary,
             )
+            s, p, survey, plan = load(database, request, session_id)
+            check_open(plan)
+            if p.version != version or p.pending or p.status not in {"active", "review"}:
+                raise HTTPException(409, "Шаг изменился. Обновите интервью")
+            if p.summary:
+                return {"summary": p.summary}
             summary = anonymize_text(draft.summary)
         p.status = "review"
         p.summary = summary
@@ -325,7 +358,7 @@ async def finish(
 
 @router.post("/sessions/{session_id}/confirm")
 async def confirm(session_id: int, form: Confirm, request: Request, database: DatabaseDependency):
-    async with request.app.state.locks[session_id % 64]:
+    async with exclusive(request, "session", session_id):
         s, p, survey, plan = load(database, request, session_id)
         # Ответ на подтверждение мог потеряться уже после записи и закрытия опроса.
         if (
@@ -356,7 +389,7 @@ async def confirm(session_id: int, form: Confirm, request: Request, database: Da
 
 @router.delete("/sessions/{session_id}")
 async def remove(session_id: int, request: Request, database: DatabaseDependency):
-    async with request.app.state.locks[session_id % 64]:
+    async with exclusive(request, "session", session_id):
         access_session(request, session_id)
         s = database.get(InterviewSession, session_id)
         if s:

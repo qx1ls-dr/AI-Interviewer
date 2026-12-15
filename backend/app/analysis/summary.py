@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from app.llm.fake import FakeProvider
 from app.llm.provider import ChatMessage, LLMProvider
+from app.llm.queue import background_calls
 from app.models import InterviewSession, Message, Survey
 from app.privacy.anonymize import anonymize_text
 from app.records import Participation, Plan, now
@@ -259,6 +260,7 @@ def _topic(name: str, respondents: dict[int, list[Finding]], total: int) -> Topi
     return summary
 
 
+@background_calls()
 async def analyze_survey(
     database: Session,
     provider: LLMProvider,

@@ -1,11 +1,13 @@
 """Единый клиент GigaChat, ограничение потока и учёт запросов."""
 
 import asyncio
+import logging
+import math
 import ssl
 import time
 from collections.abc import Sequence
-from contextlib import asynccontextmanager
 from contextvars import ContextVar
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 import httpx
@@ -16,10 +18,14 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
-from app.llm.provider import ChatMessage, LLMProvider, attempts
+from app.llm.provider import CallBudget, ChatMessage, LLMProvider, attempts
+from app.llm.queue import LocalQueue, QueueBusyError, RedisQueue, background, slot
 from app.records import Plan, Usage
 
+logger = logging.getLogger("uvicorn.error")
 RATE_LIMIT_RETRY_DELAY_SECONDS = 1
+INTERACTIVE_TIMEOUT = 80
+BACKGROUND_TIMEOUT = 240
 survey_context: ContextVar[int] = ContextVar("survey", default=0)
 
 
@@ -29,6 +35,21 @@ class GigaChatRateLimitError(RuntimeError):
 
 class GigaChatResponseError(RuntimeError):
     """Временная недоступность сервиса."""
+
+
+def retry_seconds(error):
+    headers = getattr(error, "headers", None) or {}
+    value = headers.get("Retry-After") or getattr(error, "retry_after", None)
+    if not value:
+        return 0
+    try:
+        delay = float(value)
+    except (ValueError, TypeError):
+        try:
+            delay = parsedate_to_datetime(value).timestamp() - time.time()
+        except (ValueError, TypeError, OverflowError):
+            return 0
+    return min(3600, max(0, delay)) if math.isfinite(delay) else 0
 
 
 def certificate(value):
@@ -50,7 +71,7 @@ class GigaChatProvider(LLMProvider):
     engine = None
     _client = None
     _redis = None
-    _lock = None
+    _queue = None
     _usage = (0, 0)
 
     def __init__(self, settings: Settings | None = None):
@@ -61,8 +82,16 @@ class GigaChatProvider(LLMProvider):
         self._cert = certificate(self._settings.gigachat_ca_bundle_file)
         if self._settings.redis_url:
             from redis.asyncio import Redis
+            from redis.asyncio.retry import Retry
+            from redis.backoff import NoBackoff
 
-            self._redis = Redis.from_url(self._settings.redis_url, socket_timeout=5)
+            self._redis = Redis.from_url(
+                self._settings.redis_url,
+                socket_timeout=2,
+                socket_connect_timeout=2,
+                retry=Retry(NoBackoff(), 0),
+            )
+            self._queue = RedisQueue(self._redis)
 
     async def aclose(self):
         if self._client is not None:
@@ -70,22 +99,6 @@ class GigaChatProvider(LLMProvider):
             self._client = None
         if self._redis is not None:
             await self._redis.aclose()
-
-    @asynccontextmanager
-    async def _slot(self):
-        if self._lock is None:
-            self._lock = asyncio.Lock()
-        async with self._lock:
-            if self._redis is None:
-                yield
-            else:
-                from redis.exceptions import RedisError
-
-                try:
-                    async with self._redis.lock("gigachat:slot", timeout=65, blocking_timeout=25):
-                        yield
-                except RedisError:
-                    raise GigaChatResponseError("Очередь временно недоступна") from None
 
     def _quota(self, sid):
         if self.engine is None:
@@ -106,14 +119,28 @@ class GigaChatProvider(LLMProvider):
                     raise GigaChatRateLimitError("Лимит токенов исчерпан")
 
     async def get_response(self, messages: Sequence[ChatMessage]) -> str:
-        budget = attempts.get() or [3]
-        while budget[0] > 0:
-            delay = RATE_LIMIT_RETRY_DELAY_SECONDS * 2 ** (3 - budget[0])
-            async with self._slot():
+        budget = attempts.get() or CallBudget()
+        limit = BACKGROUND_TIMEOUT if background.get() else INTERACTIVE_TIMEOUT
+        timeout = asyncio.timeout(limit - (time.monotonic() - budget.started))
+        try:
+            async with timeout:
+                return await self._generate(messages, budget)
+        except TimeoutError:
+            if timeout.expired():
+                raise QueueBusyError from None
+            raise
+
+    async def _generate(self, messages, budget):
+        if self._queue is None:
+            self._queue = LocalQueue()
+        while budget.remaining > 0:
+            delay = RATE_LIMIT_RETRY_DELAY_SECONDS * 2 ** (3 - budget.remaining)
+            queued = time.monotonic()
+            async with slot(self._queue) as lease:
                 sid = survey_context.get()
                 self._quota(sid)
                 start = time.monotonic()
-                budget[0] -= 1
+                budget.remaining -= 1
                 self._usage = (0, 0)
                 failed = True
                 try:
@@ -121,15 +148,24 @@ class GigaChatProvider(LLMProvider):
                     failed = False
                     return response
                 except (RateLimitError, GigaChatRateLimitError) as e:
-                    delay = max(delay, getattr(e, "retry_after", 0))
-                    if not budget[0] or delay > 20:
+                    delay = lease.cooldown = max(delay, retry_seconds(e))
+                    if not budget.remaining or delay > 20:
                         raise GigaChatRateLimitError("Лимит GigaChat") from None
                 except (httpx.TransportError, TimeoutError, ServerError):
-                    if not budget[0]:
+                    if not budget.remaining:
                         raise GigaChatResponseError("Сервис временно недоступен") from None
                 except (GigaChatException, httpx.HTTPError, ValueError):
                     raise GigaChatResponseError("Проверьте параметры GigaChat") from None
                 finally:
+                    end = time.monotonic()
+                    logger.info(
+                        "gigachat background=%s queue_ms=%d api_ms=%d total_ms=%d error=%s",
+                        background.get(),
+                        (start - queued) * 1000,
+                        (end - start) * 1000,
+                        (end - budget.started) * 1000,
+                        failed,
+                    )
                     if self.engine is not None:
                         with Session(self.engine) as db:
                             db.add(
@@ -137,9 +173,9 @@ class GigaChatProvider(LLMProvider):
                                     survey_id=sid,
                                     input_tokens=self._usage[0],
                                     output_tokens=self._usage[1],
-                                    elapsed_ms=int(1000 * (time.monotonic() - start)),
+                                    elapsed_ms=int(1000 * (end - start)),
                                     error=failed,
-                                    retry=budget[0] < 2,
+                                    retry=budget.remaining < 2,
                                 )
                             )
                             db.commit()

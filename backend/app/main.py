@@ -1,9 +1,10 @@
 """FastAPI. Изолируем демонстрацию от режима сбора ответов."""
 
-import asyncio
 import hashlib
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from pathlib import Path
+from weakref import WeakValueDictionary
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -26,6 +27,7 @@ from app.llm.gigachat import (
     survey_context,
 )
 from app.llm.provider import LLMProvider, LLMResponseError
+from app.llm.queue import QueueBusyError
 from app.models import Base
 from app.privacy.anonymize import PrivacyMiddleware, configure_privacy
 from app.records import PRIVATE_TABLES
@@ -81,7 +83,8 @@ def create_app(
         if not state.consent:
             raise ValueError("CONSENT_FILE пуст")
         state.consent_version = hashlib.sha256(state.consent.encode()).hexdigest()
-        state.locks = [asyncio.Lock() for _ in range(64)]
+        state.locks = WeakValueDictionary()
+        state.openings = OrderedDict()
         state.database_engine = create_database_engine(url)
         state.identity_engine = create_database_engine(identity_url)
         try:
@@ -131,6 +134,14 @@ def create_app(
     async def invalid(request: Request, exc: RequestValidationError):
         return JSONResponse(
             status_code=422, content={"detail": "Проверьте заполнение полей и длину ответа."}
+        )
+
+    @app.exception_handler(QueueBusyError)
+    async def busy(request: Request, exc: QueueBusyError):
+        return JSONResponse(
+            status_code=503,
+            headers={"Retry-After": "5"},
+            content={"detail": "Интервьюер занят. Повторите попытку через несколько секунд."},
         )
 
     async def unavailable(request: Request, exc: Exception):

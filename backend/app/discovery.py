@@ -21,6 +21,7 @@ from app.analysis.summary import OTHER, Extraction, _safe
 from app.config import get_settings
 from app.database import create_database_engine
 from app.llm.gigachat import GigaChatProvider, survey_context
+from app.llm.queue import background_calls
 from app.models import InterviewSession
 from app.privacy.anonymize import configure_privacy, privacy_scope
 from app.records import Participation, Plan
@@ -214,6 +215,7 @@ def review(items):
     return accepted
 
 
+@background_calls()
 async def run(args):
     # Ошибка загрузки нативных библиотек не должна расходовать квоту API.
     import_module("sklearn.cluster")

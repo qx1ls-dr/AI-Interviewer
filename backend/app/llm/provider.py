@@ -1,14 +1,23 @@
 """Единый интерфейс вызова языковой модели."""
 
 import json
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from typing import Literal, TypedDict, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
-attempts: ContextVar[list[int] | None] = ContextVar("attempts", default=None)
+
+@dataclass
+class CallBudget:
+    remaining: int = 3
+    started: float = field(default_factory=time.monotonic)
+
+
+attempts: ContextVar[CallBudget | None] = ContextVar("attempts", default=None)
 
 
 class ChatMessage(TypedDict):
@@ -31,7 +40,7 @@ class LLMProvider(ABC):
     async def get_json_response(
         self, messages: Sequence[ChatMessage], response_model: type[ResponseModel]
     ) -> ResponseModel:
-        token = attempts.set([3])
+        token = attempts.set(CallBudget())
         try:
             return await self._validate_json(messages, response_model)
         finally:

@@ -12,6 +12,12 @@ jobs:
   backend:
     name: Backend (Python ${{ matrix.python }})
     runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: --health-cmd "redis-cli ping" --health-interval 2s --health-timeout 2s --health-retries 10
     strategy:
       matrix:
         python: ["3.11", "3.12"]
@@ -29,6 +35,8 @@ jobs:
           uv run ruff check .
           uv run ruff format --check .
       - name: Pytest
+        env:
+          TEST_REDIS_URL: redis://127.0.0.1:6379/0
         run: uv run pytest -q
       - name: Optional clustering
         if: matrix.python == '3.12'

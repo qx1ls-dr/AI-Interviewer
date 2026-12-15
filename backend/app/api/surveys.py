@@ -234,6 +234,7 @@ async def generate(
     actor(request)
     if survey_id is not None:
         owned(database, request, survey_id)
+        database.rollback()
     if isinstance(provider, FakeProvider):
         return Questions(
             questions=[
