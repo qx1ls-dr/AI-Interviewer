@@ -43,5 +43,15 @@ npm-debug.log*
 .DS_Store
 Thumbs.db
 
-# Локальные настройки Claude Code
-.claude/settings.local.json
+# Локальные настройки и рабочие данные
+/certs/
+*.crt
+*.sqlite3-*
+*.db
+*.db-*
+*.csv
+**/test-results/
+**/playwright-report/
+.envrc
+.env.*.local
+debug.log

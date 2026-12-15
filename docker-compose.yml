@@ -1,45 +1,126 @@
-# Локальное окружение: PostgreSQL с pgvector, Redis и серверная часть.
-# Фронтенд в разработке запускается отдельно: cd frontend && npm run dev
+name: ai-interviewer
+x-app: &app
+  build: ./backend
+  image: ${COMPOSE_PROJECT_NAME:-ai-interviewer}-api:local
+
+x-identity-db: &identity-db
+  IDENTITY_DATABASE_URL: postgresql://interviewer_identity:${IDENTITY_DB_PASSWORD:?Set IDENTITY_DB_PASSWORD}@db:5432/identity
+x-analytics-db: &analytics-db
+  ANALYTICS_DATABASE_URL: postgresql://interviewer_analytics:${ANALYTICS_DB_PASSWORD:?Set ANALYTICS_DB_PASSWORD}@db:5432/analytics
+x-analysis-env: &analysis-env
+  <<: *analytics-db
+  APP_ENV: ${APP_ENV:-development}
+  LLM_PROVIDER: ${LLM_PROVIDER:-fake}
+  GIGACHAT_CREDENTIALS:
+  GIGACHAT_SCOPE:
+  GIGACHAT_MODEL:
+  GIGACHAT_BASE_URL:
+  GIGACHAT_AUTH_URL:
+  GIGACHAT_CA_BUNDLE_FILE:
+  BLOCKED_NAMES_CSV:
+  TOKEN_LIMIT:
+  REDIS_URL: redis://redis:6379/0
+x-certs: &certs
+  volumes:
+    - ./certs:/certs:ro
 services:
   db:
     image: pgvector/pgvector:pg16
     environment:
-      POSTGRES_USER: ${POSTGRES_USER:-interviewer}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-interviewer}
+      POSTGRES_USER: interviewer
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
       POSTGRES_DB: postgres
-    ports:
-      # Порты открыты только на этой машине: в БД identity лежат ПДн.
-      - "127.0.0.1:5432:5432"
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+      IDENTITY_DB_PASSWORD: ${IDENTITY_DB_PASSWORD:?Set IDENTITY_DB_PASSWORD}
+      ANALYTICS_DB_PASSWORD: ${ANALYTICS_DB_PASSWORD:?Set ANALYTICS_DB_PASSWORD}
     volumes:
       - pgdata:/var/lib/postgresql/data
-      # Создаёт две раздельные БД: identity и analytics (п. 4.8.1 ТЗ).
       - ./infra/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-interviewer}"]
-      interval: 5s
-      retries: 10
-
+      test:
+        - CMD-SHELL
+        - >-
+          PGPASSWORD="$$IDENTITY_DB_PASSWORD" psql -X -h 127.0.0.1 -U interviewer_identity -d identity -Atqc 'SELECT 1' >/dev/null
+          && PGPASSWORD="$$ANALYTICS_DB_PASSWORD" psql -X -h 127.0.0.1 -U interviewer_analytics -d analytics -Atqc 'SELECT 1' >/dev/null
+      interval: 3s
+      timeout: 3s
+      retries: 20
   redis:
     image: redis:7-alpine
-    ports:
-      - "127.0.0.1:6379:6379"
-
+    command: ["redis-server","--appendonly","yes"]
+    volumes: [queue:/data]
+    healthcheck:
+      test: ["CMD","redis-cli","ping"]
+      interval: 3s
+      retries: 20
   backend:
-    build: ./backend
-    env_file:
-      - path: .env
-        required: false
+    <<: [*app, *certs]
     environment:
-      IDENTITY_DATABASE_URL: postgresql://${POSTGRES_USER:-interviewer}:${POSTGRES_PASSWORD:-interviewer}@db:5432/identity
-      ANALYTICS_DATABASE_URL: postgresql://${POSTGRES_USER:-interviewer}:${POSTGRES_PASSWORD:-interviewer}@db:5432/analytics
-      REDIS_URL: redis://redis:6379/0
-    ports:
-      - "127.0.0.1:8000:8000"
+      <<: [*analysis-env, *identity-db]
+      ADMIN_USERNAME:
+      ADMIN_PASSWORD:
+      PUBLIC_ORIGIN:
+      CONSENT_FILE:
+      CRISIS_CONTACTS:
+      RETENTION_DAYS:
+      RUB_PER_MILLION_TOKENS:
     depends_on:
-      db:
-        condition: service_healthy
-      redis:
-        condition: service_started
-
+      db: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    command: ["sh","-ec","alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --no-access-log"]
+    healthcheck:
+      test: ["CMD","python","-c","import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health',timeout=4)"]
+      interval: 5s
+      timeout: 6s
+      retries: 20
+  worker:
+    <<: [*app, *certs]
+    environment:
+      <<: *analysis-env
+      RQ_REDIS_URL: redis://redis:6379/0
+    command: ["rq","worker","analysis"]
+    depends_on:
+      backend: {condition: service_healthy}
+  web:
+    build: ./frontend
+    ports: ["127.0.0.1:${WEB_PORT:-8080}:80"]
+    depends_on:
+      backend: {condition: service_healthy}
+  retention:
+    <<: *app
+    environment:
+      <<: [*identity-db, *analytics-db]
+      RETENTION_DAYS:
+    profiles: [retention]
+    depends_on:
+      backend: {condition: service_healthy}
+    command: ["sh","-ec","while true; do python -m app.retention --apply; sleep 86400; done"]
+  backup:
+    image: pgvector/pgvector:pg16
+    profiles: [backup]
+    depends_on:
+      db: {condition: service_healthy}
+    environment:
+      PGHOST: db
+      IDENTITY_DB_PASSWORD: ${IDENTITY_DB_PASSWORD:?Set IDENTITY_DB_PASSWORD}
+      ANALYTICS_DB_PASSWORD: ${ANALYTICS_DB_PASSWORD:?Set ANALYTICS_DB_PASSWORD}
+    volumes: ["./backups:/backup"]
+    entrypoint:
+      - sh
+      - -ec
+      - |
+        umask 077
+        while true; do
+          dest=/backup/$$(date -u +%Y%m%dT%H%M%SZ)
+          mkdir "$$dest"
+          PGPASSWORD="$$ANALYTICS_DB_PASSWORD" pg_dump -U interviewer_analytics -Fc -f "$$dest/analytics.dump" analytics
+          PGPASSWORD="$$IDENTITY_DB_PASSWORD" pg_dump -U interviewer_identity -Fc -f "$$dest/identity.dump" identity
+          for db in analytics identity; do
+            pg_restore -l "$$dest/$$db.dump" >/dev/null
+          done
+          touch "$$dest/complete"
+          sleep 86400
+        done
 volumes:
   pgdata:
+  queue:

@@ -4,22 +4,44 @@
 """
 
 from functools import lru_cache
+from typing import Literal
 
+from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=(".env", "../.env"), extra="ignore")
 
-    app_env: str = "development"
+    app_env: Literal["development", "pilot", "production", "test"] = "development"
+    admin_username: str = "admin"
+    admin_password: SecretStr = SecretStr("")
+    public_origin: str = ""
+    blocked_names_csv: str = ""
+    identity_database_url: str = ""
+    analytics_database_url: str = ""
+    redis_url: str = ""
+    token_limit: int = 0
+    rub_per_million_tokens: float | None = None
+    retention_days: int | None = None
 
-    # Две раздельные БД (п. 4.8.1 ТЗ): учётные записи и аналитика без идентификаторов.
-    identity_database_url: str = "postgresql://interviewer:interviewer@localhost:5432/identity"
-    analytics_database_url: str = "postgresql://interviewer:interviewer@localhost:5432/analytics"
-    redis_url: str = "redis://localhost:6379/0"
+    @property
+    def protected(self) -> bool:
+        return bool(self.admin_password.get_secret_value()) or self.app_env in {
+            "pilot",
+            "production",
+        }
 
-    # Порог анонимности k по умолчанию (п. 4.1.1 ТЗ).
-    default_k_threshold: int = 5
+    database_url: str = "sqlite:///./ai_interviewer.sqlite3"
+    llm_provider: Literal["fake", "gigachat"] = "fake"
+    consent_file: str = ""
+    crisis_contacts: str = ""
+    gigachat_credentials: SecretStr = SecretStr("")
+    gigachat_scope: str = "GIGACHAT_API_PERS"
+    gigachat_model: str = "GigaChat-3-Ultra"
+    gigachat_base_url: str = "https://api.giga.chat/v1"
+    gigachat_auth_url: str = "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"
+    gigachat_ca_bundle_file: str | None = None
 
 
 @lru_cache

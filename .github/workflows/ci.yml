@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, feature/gigachat-mvp]
   pull_request:
 
 permissions:
@@ -12,6 +12,12 @@ jobs:
   backend:
     name: Backend (Python ${{ matrix.python }})
     runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: --health-cmd "redis-cli ping" --health-interval 2s --health-timeout 2s --health-retries 10
     strategy:
       matrix:
         python: ["3.11", "3.12"]
@@ -29,7 +35,12 @@ jobs:
           uv run ruff check .
           uv run ruff format --check .
       - name: Pytest
+        env:
+          TEST_REDIS_URL: redis://127.0.0.1:6379/0
         run: uv run pytest -q
+      - name: Optional clustering
+        if: matrix.python == '3.12'
+        run: uv run --with-requirements requirements-discovery.txt pytest -q tests/test_discovery.py
 
   frontend:
     name: Frontend
@@ -47,10 +58,26 @@ jobs:
       - run: npm ci
       - run: npm run lint
       - run: npm run build
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - run: uv sync --frozen --project ../backend
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:e2e
 
   docker:
-    name: Docker image
+    name: Docker integration
     runs-on: ubuntu-latest
+    env:
+      APP_ENV: test
+      LLM_PROVIDER: fake
+      ADMIN_PASSWORD: SyntheticSmokeOnly2026
+      POSTGRES_PASSWORD: SyntheticDBOnly2026
+      IDENTITY_DB_PASSWORD: SyntheticIdentityOnly2026
+      ANALYTICS_DB_PASSWORD: SyntheticAnalyticsOnly2026
     steps:
       - uses: actions/checkout@v4
-      - run: docker build -t ai-interviewer-backend ./backend
+      - run: docker compose up -d --wait --build
+      - run: docker compose exec -T backend python - < infra/smoke.py
+      - if: always()
+        run: docker compose down
